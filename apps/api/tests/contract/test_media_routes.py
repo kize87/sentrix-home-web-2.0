@@ -1,5 +1,8 @@
+import dataclasses
 import hashlib
 import io
+import json
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +67,79 @@ def test_list_assets_for_scope(client: TestClient):
     assert len(response.json()["items"]) == 1
 
 
+def _docx() -> bytes:
+    document = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>项目计划</w:t></w:r></w:p>
+      <w:p><w:r><w:t>预算为二十万元。</w:t></w:r></w:p>
+      <w:tbl><w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>金额</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    </w:body></w:document>"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        )
+        archive.writestr("word/document.xml", document)
+    return buffer.getvalue()
+
+
+def _pdf(text: str) -> bytes:
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+    ]
+    result = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(result))
+        result.extend(f"{index} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(result)
+    result.extend(f"xref\n0 {len(objects) + 1}\n".encode())
+    result.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        result.extend(f"{offset:010d} 00000 n \n".encode())
+    result.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(result)
+
+
+@pytest.mark.parametrize(
+    ("filename", "mime", "content", "expected"),
+    [
+        (
+            "plan.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            _docx(),
+            "项目计划",
+        ),
+        ("manual.pdf", "application/pdf", _pdf("ZEPHYR84019 is the project reference"), "ZEPHYR84019"),
+        ("manual.txt", "text/plain", "项目计划 ZEPHYR84019".encode("utf-16"), "ZEPHYR84019"),
+    ],
+)
+def test_structured_documents_share_text_retrieval(client, filename, mime, content, expected):
+    response = client.post("/api/v1/media/import", files={"file": (filename, content, mime)})
+    assert response.status_code == 201, response.text
+    item = response.json()
+    assert item["indexed"] and item["event_id"] is None
+    asset_id = item["asset_id"]
+    container = client.app.state.container
+    observation = container.observation_repository.get(item["observation_id"])
+    assert expected in observation.source_text
+    assert client.get(f"/api/v1/assets/{asset_id}/file").content == content
+    assert container.lexical_index.search_fts(expected, scope_id="home-default", limit=1)[0][0] == asset_id
+    assert container.text_vector_repository.has_vector(
+        space=SEMANTIC_SPACE,
+        source_type="observation",
+        source_id=observation.id,
+        model_name=container.text_embedder.model_id,
+    )
+
+
 def test_text_import_keeps_original_bytes_and_builds_both_indexes(client: TestClient):
     text = "项目来信\r\n" + "补充说明" * 120 + "\r\n订单号 ZEPHYR84019  \r\n"
     payload = text.encode()
@@ -99,6 +175,54 @@ def test_text_import_keeps_original_bytes_and_builds_both_indexes(client: TestCl
             source_type="observation",
             source_id=observation.id,
             model_name=container.text_embedder.model_id,
+        )
+
+
+def test_email_hybrid_indexes_body_and_clears_it_on_delete(client: TestClient, monkeypatch):
+    from unittest.mock import Mock
+
+    from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest
+    from sentrix.bootstrap.assistant_wiring import build_retrieve_evidence
+
+    c = client.app.state.container
+    monkeypatch.setattr(c.settings, "embedding_scheme", "wemm")
+    reranker = Mock(model_id="test-reranker")
+    reranker.rerank.side_effect = lambda query, docs: [float("Kestrel" in doc) for doc in docs]
+    c = dataclasses.replace(c, reranker=reranker)
+    client.app.state.container = c
+
+    ids = []
+    for scope, label in (("email-test", "Kestrel"), ("email-test", "Heron"), ("other-scope", "Kestrel")):
+        data = [
+            {
+                "external_source_id": f"{label}-{scope}",
+                "text": f"{label} bookings",
+                "document_type": "email",
+                "summary": "SUMMARY_ONLY",
+            }
+        ]
+        response = client.post(
+            "/api/v1/documents/import",
+            files={"file": ("mail.json", json.dumps(data), "application/json")},
+            data={"scope_id": scope, "format": "standard"},
+        )
+        assert response.status_code == 200, response.text
+        item = response.json()["items"][0]
+        assert item["indexed"], item
+        ids.append(item["asset_id"])
+
+    query = EvidenceRequest(text="booking", scope_id="email-test", source_types=("email",))
+    use_case = build_retrieve_evidence(c)
+    result = use_case.execute(query)
+    assert result.backend == "email_hybrid" and not result.degraded
+    assert [hit.asset_id for hit in result.hits] == ids[:2]
+    assert all("lexical" in hit.channels for hit in result.hits)
+    assert all("SUMMARY_ONLY" not in doc for doc in reranker.rerank.call_args.args[1])
+    assert c.media_deletion.delete_asset(ids[0])
+    assert [hit.asset_id for hit in use_case.execute(query).hits] == [ids[1]]
+    with c.database.connect() as conn:
+        assert (
+            conn.execute("SELECT count(*) FROM email_body_fts WHERE asset_id=?", (ids[0],)).fetchone()[0] == 0
         )
 
 

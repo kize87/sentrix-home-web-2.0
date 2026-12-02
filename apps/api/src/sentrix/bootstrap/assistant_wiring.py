@@ -59,6 +59,11 @@ def build_retrieve_evidence(container: Container) -> RetrieveEvidence:
         reranker=container.reranker,
         observations=container.observation_repository,
         rerank_top_k=container.settings.rerank_top_k,
+        email_lexical=container.email_lexical_search
+        if container.settings.embedding_scheme == "wemm"
+        else None,
+        email_embedder=container.text_embedder,
+        email_vectors=container.email_vector_repository,
     )
 
 

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -34,18 +35,30 @@ class ObserveAsset(AssetObserver):
         observer: VlmObserver | None,
         observations: ObservationRepository,
         storage: MediaStorage | None = None,
+        read_document_text: Callable[[Path, str, str | None], str] | None = None,
     ) -> None:
         self._observer = observer
         self._observations = observations
         self._storage = storage
+        self._read_document_text = read_document_text
 
     def prepare(self, asset: Asset) -> ObservationSemantics | None:
         """读取文本原件或准备视觉语义，供串行提交阶段写库。"""
         if asset.media_type is MediaType.TEXT and self._storage is not None:
             try:
-                text = self._storage.path_for(asset).read_bytes().decode("utf-8")
-            except (OSError, UnicodeError):
-                log.warning("文本原件无法读取: asset=%s", asset.id)
+                path = self._storage.path_for(asset)
+                suffix = Path(asset.file_name).suffix.lower()
+                if self._read_document_text is not None and suffix in {".pdf", ".docx"}:
+                    text = self._read_document_text(path, asset.file_name, asset.mime_type)
+                else:
+                    try:
+                        text = path.read_bytes().decode("utf-8")
+                    except UnicodeError:
+                        if self._read_document_text is None or suffix != ".txt":
+                            raise
+                        text = self._read_document_text(path, asset.file_name, asset.mime_type)
+            except (OSError, ValueError) as error:
+                log.warning("文本原件无法读取: asset=%s (%s)", asset.id, error)
                 return None
             if text.strip() and "\x00" not in text:
                 return ObservationSemantics(

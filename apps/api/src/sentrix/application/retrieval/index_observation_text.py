@@ -101,6 +101,30 @@ class IndexObservationText:
         self._embedder = embedder
         self._vectors = vectors
 
+    def index_email_body(self, observation: Observation) -> int:
+        if self._vectors.has_vector(
+            space="email_body",
+            source_type=OBSERVATION_SOURCE,
+            source_id=observation.id,
+            model_name=self._embedder.model_id,
+        ):
+            return 0
+        vector = self._embedder.embed_query(observation.source_text)
+        if not vector or len(vector) != self._embedder.dimension:
+            raise ValueError("邮件正文未完成嵌入，可重新导入补齐")
+        self._vectors.upsert(
+            VectorRecord(
+                scope_id=observation.scope_id,
+                space="email_body",
+                source_type=OBSERVATION_SOURCE,
+                source_id=observation.id,
+                model_name=self._embedder.model_id,
+                vector=tuple(vector),
+                metadata={"asset_id": observation.asset_id},
+            )
+        )
+        return 1
+
     def index_document(self, observation: Observation, chunks: Sequence[TextChunk]) -> TextIndexOutcome:
         rows = 0
         for index, chunk in enumerate(chunks):

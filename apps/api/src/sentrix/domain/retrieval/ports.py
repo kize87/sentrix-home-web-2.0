@@ -122,6 +122,12 @@ class LexicalSearch(Protocol):
         ...
 
 
+class EmailLexicalSearch(Protocol):
+    """Fetch ranked email assets using a stemmed index of their original text."""
+
+    def search_email_terms(self, query: str, *, scope_id: str, limit: int) -> Sequence[tuple[str, float]]: ...
+
+
 class VectorRepository(Protocol):
     """权威向量存储。SQLite 是唯一实现，也是索引重建的数据来源。
 

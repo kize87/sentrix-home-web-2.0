@@ -439,6 +439,7 @@ def _build_importer(
             observer=container.vlm_observer if observe else None,
             observations=container.observation_repository,
             storage=container.media_storage,
+            read_document_text=container.read_document_text,
         ),
         event_assigner=lambda observation: _event_id(assigner, observation),
         event_attacher=lambda event_id, observation: container.event_repository.attach(
@@ -476,6 +477,10 @@ def _face_enroller(container: Container) -> EnrollFaces:
 def _text_indexer(container: Container) -> Callable[[Observation, str | None], int]:
     index = IndexObservationText(embedder=container.text_embedder, vectors=container.text_vector_repository)
 
+    email_index = IndexObservationText(
+        embedder=container.text_embedder, vectors=container.email_vector_repository
+    )
+
     def run(observation: Observation, event_id: str | None) -> int:
         if observation.source_text:
             legacy = container.settings.embedding_scheme == "legacy"
@@ -488,7 +493,14 @@ def _text_indexer(container: Container) -> Callable[[Observation, str | None], i
                 if legacy
                 else container.settings.document_chunk_tokens,
             )
-            return index.index_document(observation, chunks).rows
+            rows = index.index_document(observation, chunks).rows
+            asset = container.asset_repository.get(observation.asset_id)
+            if not legacy and asset is not None and asset.source_metadata.document_type == "email":
+                try:
+                    rows += email_index.index_email_body(observation)
+                except ValueError:
+                    logging.getLogger(__name__).warning("邮件正文向量未建成: %s", observation.asset_id)
+            return rows
         return index.index(observation, event_id).rows
 
     return run

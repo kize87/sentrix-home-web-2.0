@@ -9,6 +9,8 @@ dependencies = [
     "pydantic-settings>=2.6,<3",
     "python-multipart>=0.0.12,<1",
     "pillow>=11,<12",
+    "charset-normalizer>=3,<4",
+    "pypdf>=5,<7",
     "pillow-heif>=0.18,<1",
     "numpy>=1.26,<3",
     "sherpa-onnx==1.12.40",
@@ -67,6 +69,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+document-ocr = ["pypdfium2>=4,<6", "pytesseract>=0.3.13,<1"]
 dev = [
     "pytest>=8.3,<9",
     "pytest-cov>=6,<7",
