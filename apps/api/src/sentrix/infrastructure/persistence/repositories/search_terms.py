@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import uuid
 from collections.abc import Iterable, Sequence
@@ -52,6 +53,22 @@ PERSON_BRIDGE = "person_bridge"
 # 写成「NOT IN 排除集」而不是「IN 包含集」也与 ``list_entities`` 一致：没登记进
 # ``memory_spaces`` 的老 scope 仍然算家庭数据。
 _EXCLUDED_FROM_PEOPLE = "(SELECT id FROM memory_spaces WHERE include_in_people = 0)"
+
+
+ENGLISH_STOP_WORDS = frozenset(
+    (  # noqa: SIM905 - keep the English stop-word list readable
+        "i me my myself we our ours ourselves you your yours yourself yourselves he him his himself "
+        "she her hers herself it its itself they them their theirs themselves what which who whom this "
+        "that these those am is are was were be been being have has had having do does did doing a an "
+        "the and but if or because as until while of at by for with about against between into through "
+        "during before after above below to from up down in out on off over under again further then "
+        "once here there when where why how all any both each few more most other some such no nor not "
+        "only own same so than too very s t can will just don should now "
+    ).split()
+)
+_TERM = re.compile(r"[^\W_]+", re.UNICODE)
+
+_EMAIL_TERM_WEIGHT = tuple(sum(1 / (j * j) for j in range(1, i + 1)) for i in range(256))
 
 
 def _new_id() -> str:
@@ -180,6 +197,15 @@ class SqliteLexicalIndex:
             connection.execute(
                 "DELETE FROM observation_search_fts WHERE observation_id = ?", (observation.id,)
             )
+            if observation.source_text:
+                connection.execute("DELETE FROM email_body_fts WHERE observation_id = ?", (observation.id,))
+                connection.execute(
+                    """INSERT INTO email_body_fts(body, observation_id, asset_id, scope_id)
+                       SELECT ?, ?, id, scope_id FROM assets
+                       WHERE id = ?
+                         AND json_extract(metadata_json, '$.source_metadata.document_type') = 'email'""",
+                    (observation.source_text, observation.id, observation.asset_id),
+                )
             for row in rows:
                 _insert_term(connection, row)
         return len(rows)
@@ -282,6 +308,29 @@ class SqliteLexicalIndex:
         return int(row["n"]) if row else 0
 
     # ---- 读取 ----------------------------------------------------------------
+
+    def search_email_terms(self, query: str, *, scope_id: str, limit: int) -> Sequence[tuple[str, float]]:
+        terms = list(dict.fromkeys(t for t in _TERM.findall(query.lower()) if t not in ENGLISH_STOP_WORDS))
+        if not terms:
+            return ()
+        scores: dict[str, float] = {}
+        order_keys: dict[str, str] = {}
+        with self._database.connect() as db:
+            db.execute("CREATE VIRTUAL TABLE temp.email_query USING fts5(body, tokenize='porter unicode61')")
+            db.execute("CREATE VIRTUAL TABLE temp.email_query_vocab USING fts5vocab(temp,email_query,'row')")
+            db.execute("INSERT INTO email_query VALUES (?)", (" ".join(terms),))
+            for (term,) in db.execute("SELECT term FROM email_query_vocab ORDER BY term"):
+                for asset_id, source_key, frequency in db.execute(
+                    """SELECT f.asset_id, COALESCE(a.external_source_id,a.id),
+                       count(DISTINCT min(v.offset+1,16383))
+                       FROM email_body_vocab v JOIN email_body_fts f ON f.rowid=v.doc
+                       JOIN assets a ON a.id=f.asset_id
+                       WHERE v.term=? AND f.scope_id=? GROUP BY f.asset_id""",
+                    (term, scope_id),
+                ):
+                    scores[asset_id] = scores.get(asset_id, 0.0) + _EMAIL_TERM_WEIGHT[min(frequency, 255)]
+                    order_keys[asset_id] = source_key
+        return sorted(scores.items(), key=lambda item: (-item[1], order_keys[item[0]]))[:limit]
 
     def search_fts(self, query: str, *, scope_id: str | None, limit: int) -> Sequence[tuple[str, int]]:
         """每个 query token 独立查一次，按 asset 累计命中数。

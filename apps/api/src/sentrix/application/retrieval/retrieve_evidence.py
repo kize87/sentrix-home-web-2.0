@@ -63,7 +63,13 @@ from sentrix.domain.media.ports import AssetRepository, MediaStorage, Observatio
 from sentrix.domain.retrieval.conditions import Condition
 from sentrix.domain.retrieval.fusion import DEFAULT_CHANNEL_WEIGHTS, fuse
 from sentrix.domain.retrieval.models import CandidateHit, ChannelTrace, FusedCandidate
-from sentrix.domain.retrieval.ports import Reranker, VisualEvidenceUtility
+from sentrix.domain.retrieval.ports import (
+    EmailLexicalSearch,
+    Reranker,
+    TextEmbedder,
+    VectorRepository,
+    VisualEvidenceUtility,
+)
 
 log = logging.getLogger("sentrix.retrieval.evidence")
 
@@ -240,7 +246,13 @@ class RetrieveEvidence:
         assets: AssetRepository | None = None,
         media_storage: MediaStorage | None = None,
         utility_concurrency: int = 2,
+        email_lexical: EmailLexicalSearch | None = None,
+        email_embedder: TextEmbedder | None = None,
+        email_vectors: VectorRepository | None = None,
     ) -> None:
+        self._email_lexical = email_lexical
+        self._email_embedder = email_embedder
+        self._email_vectors = email_vectors
         self._visual = visual
         self._lexical = lexical
         self._metadata = metadata
@@ -264,6 +276,7 @@ class RetrieveEvidence:
         query: str,
         candidates: Sequence[FusedCandidate],
         traces: list[ChannelTrace],
+        email_body: bool = False,
     ) -> list[FusedCandidate]:
         """把 RRF 头部交给交叉编码器重排；任何失败都原样返回。
 
@@ -284,8 +297,9 @@ class RetrieveEvidence:
         observations = self._observations
         if reranker is None or observations is None:
             return list(candidates)
-        head = list(candidates[: self._rerank_top_k])
-        tail = list(candidates[self._rerank_top_k :])
+        depth = len(candidates) if email_body else self._rerank_top_k
+        head = list(candidates[:depth])
+        tail = list(candidates[depth:])
         if not head:
             return list(candidates)
 
@@ -297,7 +311,7 @@ class RetrieveEvidence:
                 key=lambda item: item.updated_at,
                 default=None,
             )
-            documents.append(compose_text(latest) if latest is not None else "")
+            documents.append((latest.source_text if email_body else compose_text(latest)) if latest else "")
         scorable = [index for index, document in enumerate(documents) if document]
         if not scorable:
             traces.append(
@@ -485,10 +499,98 @@ class RetrieveEvidence:
         )
         return ranked[:limit]
 
+    def _email_search(self, text: str, scope_id: str, limit: int) -> EvidenceResult | None:
+        lexical, embedder, vectors = self._email_lexical, self._email_embedder, self._email_vectors
+        if lexical is None or embedder is None or vectors is None:
+            return None
+        start = time.monotonic()
+        vector = embedder.embed_query(text)
+        started_lexical = time.monotonic()
+        if vector and len(vector) == embedder.dimension:
+            found = vectors.search_exact(
+                space="email_body",
+                vector=vector,
+                limit=20,
+                scope_id=scope_id,
+                model_name=embedder.model_id,
+            )
+            dense = {
+                asset: hit.score for hit in found if isinstance(asset := hit.metadata.get("asset_id"), str)
+            }
+        else:
+            dense = {}
+        sparse = dict(lexical.search_email_terms(text, scope_id=scope_id, limit=20))
+        trace = [
+            ChannelTrace(
+                channel=TEXT_CHANNEL,
+                status="ok" if dense else "degraded",
+                reason="" if dense else "邮件正文向量不可用或尚未回填",
+                backend="sqlite_email_body",
+                candidate_count=len(dense),
+                latency_ms=round((started_lexical - start) * 1000, 3),
+            ),
+            ChannelTrace(
+                channel=LEXICAL_CHANNEL,
+                status="ok",
+                backend="fts5_porter_ts_rank",
+                candidate_count=len(sparse),
+                latency_ms=round((time.monotonic() - started_lexical) * 1000, 3),
+            ),
+        ]
+        legs = {
+            name: [
+                CandidateHit(asset_id=asset, channel=name, rank=rank, raw_score=score)
+                for rank, (asset, score) in enumerate(ids.items(), 1)
+            ]
+            for name, ids in ((TEXT_CHANNEL, dense), (LEXICAL_CHANNEL, sparse))
+        }
+        scores = fuse(legs, channel_weights={TEXT_CHANNEL: 1.0, LEXICAL_CHANNEL: 1.0})
+        # RE-call breaks score ties by input leg order and preserves them through BGE.
+        insertion = {key: pos for pos, key in enumerate(dict.fromkeys((*dense, *sparse)))}
+        scores = sorted(scores, key=lambda hit: (-hit.score, insertion[hit.asset_id]))
+        ranked = self._rerank(query=text, candidates=scores, traces=trace, email_body=True)[
+            : min(5, max(1, limit))
+        ]
+        degraded = next((entry.reason for entry in trace if entry.status == "degraded"), "")
+        if self._reranker is None:
+            degraded = degraded or "BGE 重排未配置"
+        ids = tuple(hit.asset_id for hit in ranked)
+        return EvidenceResult(
+            hits=tuple(
+                EvidenceHit(
+                    asset_id=hit.asset_id, score=hit.score, channels=hit.channels, raw_scores=hit.raw_scores
+                )
+                for hit in ranked
+            ),
+            backend="email_hybrid",
+            degraded=bool(degraded),
+            degraded_reason=degraded,
+            channel_trace=tuple(trace),
+            primary_asset_ids=ids,
+            fused_asset_ids=ids,
+        )
+
     def execute(self, request: EvidenceRequest) -> EvidenceResult:
         text = request.text.strip()
         if not text:
             return EvidenceResult()
+        if (
+            request.source_types == ("email",)
+            and request.scope_id
+            and not (
+                request.conditions
+                or request.linked_person_assets is not None
+                or request.excluded_scopes
+                or request.time_bounds
+                or request.place
+                or request.person
+                or request.media_types
+                or request.negated_media
+            )
+        ):
+            email_result = self._email_search(text, request.scope_id, request.limit)
+            if email_result is not None:
+                return email_result
         limit = max(1, request.limit)
         recall_limit = limit * RECALL_OVERSAMPLE_FACTOR
         person_assets = request.linked_person_assets

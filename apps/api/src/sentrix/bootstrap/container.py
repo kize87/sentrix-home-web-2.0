@@ -86,6 +86,7 @@ from sentrix.domain.memories.rotation import RotationRepository
 from sentrix.domain.places.aliases import PlaceAliases
 from sentrix.domain.places.ports import AssetPlaceRepository, PlaceResolver
 from sentrix.domain.retrieval.ports import (
+    EmailLexicalSearch,
     EmbeddingHealthProbe,
     LexicalIndex,
     LexicalSearch,
@@ -185,7 +186,10 @@ from sentrix.infrastructure.persistence.repositories.spaces import SqliteSpaceRe
 from sentrix.infrastructure.persistence.repositories.structured import (
     SqliteStructuredQueryRepository,
 )
-from sentrix.infrastructure.persistence.repositories.text_vectors import SqliteTextVectorRepository
+from sentrix.infrastructure.persistence.repositories.text_vectors import (
+    SqliteEmailVectorRepository,
+    SqliteTextVectorRepository,
+)
 from sentrix.infrastructure.persistence.repositories.turns import SqliteTurnRepository
 from sentrix.infrastructure.persistence.repositories.vectors import SqliteVectorRepository
 from sentrix.infrastructure.persistence.repositories.video import SqliteVideoRepository
@@ -299,6 +303,7 @@ class Container:
     # 调用方按用途注入：视觉通道、导入即向量化用 ``vector_repository``；文本召回与
     # 观察文本索引用 ``text_vector_repository``。
     vector_repository: VectorRepository
+    email_vector_repository: VectorRepository
     text_vector_repository: VectorRepository
     vector_index: VectorIndex
     visual_embedder: VisualEmbedder
@@ -336,6 +341,7 @@ class Container:
     # 词法投影的写侧与读侧由同一个 SQLite 适配器实现（它是同一张投影表的两个方向），
     # 这里按两个端口分别声明：调用方在类型上就看得出自己只需要其中一侧。
     lexical_index: LexicalIndex
+    email_lexical_search: EmailLexicalSearch
     lexical_search: LexicalSearch
     # 结构化聚合（S6 T121b）。与上面两个词法端口分开：那两个是**投影**
     # （可重建的派生表），这个是对 assets / asset_places / entity_mentions
@@ -643,6 +649,7 @@ class Container:
             ),
             audio_repository=SqliteAudioRepository(database),
             vector_repository=SqliteVectorRepository(database),
+            email_vector_repository=SqliteEmailVectorRepository(database),
             text_vector_repository=SqliteTextVectorRepository(database),
             vector_index=QdrantVectorIndex(settings.qdrant_dir),
             visual_embedder=visual_embedder,
@@ -690,6 +697,7 @@ class Container:
                 else 768,
             ),
             lexical_index=lexical,
+            email_lexical_search=lexical,
             lexical_search=lexical,
             structured_query_repository=SqliteStructuredQueryRepository(database, place_aliases),
             face_repository=SqliteFaceRepository(database),

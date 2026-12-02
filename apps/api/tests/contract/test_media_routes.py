@@ -1,5 +1,7 @@
+import dataclasses
 import hashlib
 import io
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,6 +101,54 @@ def test_text_import_keeps_original_bytes_and_builds_both_indexes(client: TestCl
             source_type="observation",
             source_id=observation.id,
             model_name=container.text_embedder.model_id,
+        )
+
+
+def test_email_hybrid_indexes_body_and_clears_it_on_delete(client: TestClient, monkeypatch):
+    from unittest.mock import Mock
+
+    from sentrix.application.retrieval.retrieve_evidence import EvidenceRequest
+    from sentrix.bootstrap.assistant_wiring import build_retrieve_evidence
+
+    c = client.app.state.container
+    monkeypatch.setattr(c.settings, "embedding_scheme", "wemm")
+    reranker = Mock(model_id="test-reranker")
+    reranker.rerank.side_effect = lambda query, docs: [float("Kestrel" in doc) for doc in docs]
+    c = dataclasses.replace(c, reranker=reranker)
+    client.app.state.container = c
+
+    ids = []
+    for scope, label in (("email-test", "Kestrel"), ("email-test", "Heron"), ("other-scope", "Kestrel")):
+        data = [
+            {
+                "external_source_id": f"{label}-{scope}",
+                "text": f"{label} bookings",
+                "document_type": "email",
+                "summary": "SUMMARY_ONLY",
+            }
+        ]
+        response = client.post(
+            "/api/v1/documents/import",
+            files={"file": ("mail.json", json.dumps(data), "application/json")},
+            data={"scope_id": scope, "format": "standard"},
+        )
+        assert response.status_code == 200, response.text
+        item = response.json()["items"][0]
+        assert item["indexed"], item
+        ids.append(item["asset_id"])
+
+    query = EvidenceRequest(text="booking", scope_id="email-test", source_types=("email",))
+    use_case = build_retrieve_evidence(c)
+    result = use_case.execute(query)
+    assert result.backend == "email_hybrid" and not result.degraded
+    assert [hit.asset_id for hit in result.hits] == ids[:2]
+    assert all("lexical" in hit.channels for hit in result.hits)
+    assert all("SUMMARY_ONLY" not in doc for doc in reranker.rerank.call_args.args[1])
+    assert c.media_deletion.delete_asset(ids[0])
+    assert [hit.asset_id for hit in use_case.execute(query).hits] == [ids[1]]
+    with c.database.connect() as conn:
+        assert (
+            conn.execute("SELECT count(*) FROM email_body_fts WHERE asset_id=?", (ids[0],)).fetchone()[0] == 0
         )
 
 

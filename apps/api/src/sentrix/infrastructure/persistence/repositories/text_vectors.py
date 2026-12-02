@@ -14,3 +14,9 @@ class SqliteTextVectorRepository(VectorTableRepository):
     """文本向量的权威存储（``text_vectors``）。"""
 
     _TABLE = "text_vectors"
+
+
+class SqliteEmailVectorRepository(VectorTableRepository):
+    """Email body embeddings with an independent storage lifecycle."""
+
+    _TABLE = "email_vectors"
